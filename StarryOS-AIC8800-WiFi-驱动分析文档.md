@@ -54,7 +54,7 @@ SDIO 操作提交后可能尚未完成。此时 owner 把这次操作保存在�
 
 ## 二、rdif 怎样把 AIC 驱动接入内核
 
-rdif 是 AIC 驱动对内核提供的适配层。它向上按通用设备接口交出启动、收发、控制与中断端点，向下独占 `SdioCard` 与 SDIO 控制器 host，中间用一个 `AicOwner` 把 `AicDevice` 提出的动作与卡上的 SDIO 操作串起来。本节展开适配层的三个侧面：一次推进怎样组织（2.1）、中断怎样被接住并转交（2.2）、接口与运行环境怎样建立（2.3）；最后说明由中断与等待共同决定的 CPU 使用方式（2.4）。
+rdif 是 AIC 驱动对内核提供的适配层。它向上按通用设备接口交出启动、收发、控制与中断端点，向下独占 `SdioCard` 与 SDIO 控制器 host，中间用一个 `AicOwner` 把 `AicDevice` 提出的动作与卡上的 SDIO 操作串起来。本节依次说明一次推进怎样组织（2.1）、中断怎样被接住并转交（2.2）、接口与运行环境怎样建立（2.3），以及驱动运行时的中断触发、调度粒度与及时性（2.4）。
 
 普通发包在到达 rdif 之前，已经由网络协议侧决定出口设备并完成封装；连接等控制请求也由网络运行时交给 rdif。[协议处理](tgoskits/net/ax-net/src/service.rs)、[路由与设备选择](tgoskits/net/ax-net/src/router.rs)、[队列接口](tgoskits/net/ax-net/src/queue_runtime/executor/mod.rs)。
 
@@ -78,7 +78,7 @@ flowchart TD
     class H queue
 ```
 
-图中最后一步已经进入驱动领域：队列线程取出待发帧后，调用的就是 rdif 的 TX 接口。
+图中最后一步已进入驱动：队列线程取出待发帧后调用 rdif 的 TX 接口。
 
 #### 驱动触发源
 
@@ -110,7 +110,7 @@ pub(crate) struct AicOwner<H: CompletionIrqRearmHost + 'static> {
 }
 ```
 
-owner 对运行环境只暴露有限几个入口：`start` 发起卡识别，`advance` 推进一轮，`rearm_and_advance` 推进一轮并在结束时恢复中断投递，`quiesce` 停止中断投递，`shutdown` 中止在途操作并关闭中断。一次推进的顺序是固定的：先把上一轮积压的输出项送出去，再取一次中断快照，随后循环检查“未完成的卡识别 → 未完成的 SDIO 操作 → 新的控制请求 → 待发帧 → 期限”。核心每给出一个动作，owner 立即执行：提交一次 SDIO 操作、发布一个业务事件，或返回一个等待条件。一轮最多走 16 步，防止单个动作无限展开；同一时间只允许一个 SDIO 操作在飞，完成结果带着发起时的请求 ID 交回核心。构造 owner 时卡中断先被屏蔽，直到核心进入确实需要它的阶段，才按 2.2 的规则放开。
+owner 对运行环境只暴露有限几个入口：`start` 发起卡识别，`advance` 推进一轮，`rearm_and_advance` 推进一轮并在结束时恢复中断投递，`quiesce` 停止中断投递，`shutdown` 中止在途操作并关闭中断。一次推进的顺序是固定的：先把上一轮积压的输出项送出去，再取一次中断快照，随后循环检查“未完成的卡识别 → 未完成的 SDIO 操作 → 新的控制请求 → 待发帧 → 期限”。核心每给出一个动作，owner 随即执行：提交一次 SDIO 操作、发布一个业务事件，或返回一个等待条件。一轮最多 16 步，单个动作不会无限展开；同一时间只允许一个 SDIO 操作在飞，完成结果带着发起时的请求 ID 交回核心。构造 owner 时卡中断先被屏蔽，直到核心进入确实需要它的阶段，才按 2.2 的规则放开。
 
 ```mermaid
 flowchart TD
@@ -129,7 +129,7 @@ flowchart TD
     A -->|等待要求| T[owner 返回等待条件]
 ```
 
-图中的三个出口，对应核心能够给出的三类结果：提交一次 SDIO 操作、发布一个业务事件、返回一个等待条件。`AicOwner` 自身没有线程，也不睡眠：它只在被调用时工作，并把“下一次什么时候再调用我”作为返回值交出去。
+图中的三个出口，对应核心能够给出的三类结果：提交一次 SDIO 操作、发布一个业务事件、返回一个等待条件。`AicOwner` 自身没有线程，也不睡眠：它只在被调用时工作，并以返回值给出下一次调用所需的条件。
 
 ### 2.2 中断的设计
 
@@ -208,7 +208,7 @@ owner 原样上交，由运行环境决定线程是睡在通知上还是睡到�
 | 中断接口 `AicHardIrq`、`AicPollIrqControl` | 记录中断事实；关闭、恢复中断并推进或停止设备 | 前者写入 `IrqLatch`，后者调用 owner |
 | 设备控制接口 `AicNetControl` | 读取设备 MAC 地址 | 读取 owner 启动后发布的地址 |
 
-设备只提供一个队列组，TX 与 RX 各带一对有界环：提交环把缓冲区交给 owner，完成环把用过的缓冲区交回。环的容量与缓冲区大小来自 `AicRdifOptions`，默认每个方向 32 个缓冲区、每个 2048 字节；提交失败时缓冲区原样退回，调用方据此退避而不是自旋等待。[队列实现](tgoskits/drivers/net/aic8800/src/rdif/device/queues.rs)。
+设备只提供一个队列组，TX 与 RX 各带一对有界环：提交环把缓冲区交给 owner，完成环把用过的缓冲区交回。环的容量与缓冲区大小来自 `AicRdifOptions`，默认每个方向 32 个缓冲区、每个 2048 字节；提交失败时缓冲区原样退回，调用方据此退避而非自旋。[队列实现](tgoskits/drivers/net/aic8800/src/rdif/device/queues.rs)。
 
 ##### TX：从网络协议线程交给 owner
 
@@ -237,89 +237,155 @@ OS Glue 负责把具体资源接入 rdif。在 SG2002/CV181x 平台上，`ax-dri
 3. **建立线程与中断**：在需要服务队列组的每个 CPU 上创建固定亲和性的 `net-queue-cpuN` 线程；为每个中断端点注册一条同样绑定到该 CPU 的中断；全部注册完成后统一使能。
 4. **启动与发布**：线程在自己的 CPU 上完成设备启动与队列初始化并报告结果；启动成功的设备才作为网络端口发布给协议侧，运行时对象交给 `ax_net::init_network`。
 
-启动接口的存在正是为了第 4 步：`AicOwnerStartup` 持有 owner，队列线程在亲和性与中断都就绪之后调用它的 `start` 与 `advance`，完成卡识别和固件启动；启动成功后，同一个 owner 被移交给该队列组的中断控制端点，运行期由 `rearm_and_check` 推进。设备若在启动阶段报告不存在，该队列组会被标记并从发布列表中剔除。板上配置的启动事务（例如开机即连接某个网络）同样作为一次普通控制请求，在上述步骤之后、网络服务发布之前提交。[线程创建](tgoskits/net/ax-net/src/queue_runtime/mod.rs)、[队列线程调用](tgoskits/net/ax-net/src/queue_runtime/executor/mod.rs)、[owner 转移与运行入口](tgoskits/drivers/net/aic8800/src/rdif/device/endpoints/startup.rs)。
+第 4 步由启动接口承担：`AicOwnerStartup` 持有 owner，队列线程在亲和性与中断都就绪之后调用它的 `start` 与 `advance`，完成卡识别和固件启动；启动成功后，同一个 owner 被移交给该队列组的中断控制端点，运行期由 `rearm_and_check` 推进。设备若在启动阶段报告不存在，该队列组会被标记并从发布列表中剔除。板上配置的启动事务（例如开机即连接某个网络）同样作为一次普通控制请求，在上述步骤之后、网络服务发布之前提交。[线程创建](tgoskits/net/ax-net/src/queue_runtime/mod.rs)、[队列线程调用](tgoskits/net/ax-net/src/queue_runtime/executor/mod.rs)、[owner 转移与运行入口](tgoskits/drivers/net/aic8800/src/rdif/device/endpoints/startup.rs)。
 
-### 2.4 驱动的 CPU 调度
+### 2.4 运行时的中断触发、调度粒度与及时性
 
-驱动的推进是 CPU 上被中断与期限唤起的有限次推进。
+驱动的推进发生在固定 CPU 的队列线程上。`NetworkRuntimeBuilder` 为每个需要服务队列组的 CPU 创建 `net-queue-cpuN` 线程（固定 CPU）；线程独占这些队列组以及组内的 `AicOwner` 与 `SdioCard`，驱动自身没有线程，也不需要跨 CPU 互斥。线程先在自己的 CPU 上完成设备启动与队列初始化，随后进入主循环：处理本 CPU 上的队列组，无可运行工作时阻塞，等待通知或最近的重试期限。
 
-**调度单位是队列组，不是数据包。** 每个队列组被分配一个 owner CPU，该 CPU 上有一个 `net-queue-cpuN` 线程持有这些组，这些组的中断也注册到同一个 CPU。组与线程之间不需要锁：owner 与 `SdioCard` 都是单一所有者对象，把它们和中断钉在同一个 CPU 上，就不必再做跨 CPU 互斥。这也解释了前文两处“CPU 不对即失败”的处理——中断落到别的 CPU，或线程跑到了别的 CPU，队列组都会被禁用，而不是带着不确定的所有者继续运行。[线程创建](tgoskits/net/ax-net/src/queue_runtime/mod.rs)、[队列组调度状态](tgoskits/net/ax-net/src/queue_runtime/state.rs)。
+#### 中断触发
 
-**线程只在被通知或到期限时工作。** 线程主循环一轮处理 CPU 预算内的若干队列组：先把待执行的组领入轮询态，再按预算回收 TX、提交 TX、补充与回收 RX，最后让组转入空闲或保持待执行；没有可运行工作时，线程睡在通知上，或睡到最近的重试期限。[队列线程主循环](tgoskits/net/ax-net/src/queue_runtime/executor/mod.rs)。
+驱动参与卡中断与控制器完成中断两类中断=。中断只投递到队列组的 owner CPU：硬中断在该 CPU 上记录事实、屏蔽电平源，并把所属队列组由空闲置为待执行，然后通知队列线程。组已处于待执行或正在轮询时，硬中断只补一个“期间又有事”的标记而不再发出通知。线程正在等待则被直接唤醒；尚未进入等待时，通知只留下一个待处理位，由其下一次进入等待时立即消费。除中断之外，待发帧入队、控制请求提交以及 owner 自己发布的完成项，也以同样的方式让队列组转入待执行；核心给出的重试期限则由线程睡到该时刻后重新推进。
 
-**中断与线程之间靠一个状态标记加一次通知交接。** 硬中断把组从空闲置为待执行；若组正在轮询，则只补一个“期间又有事”的标记，避免丢失这一轮内到来的第二次事件。通知作用于该线程的唤醒句柄：线程正在等待就被唤醒，尚未等待则保留一个待处理位，下次进入等待时立即返回。轮询结束时若发现该标记，组会保持待执行而不转入空闲，同一线程随即再走一轮。[队列组调度状态](tgoskits/net/ax-net/src/queue_runtime/state.rs)、[线程通知](tgoskits/net/ax-net/src/queue_runtime/notify.rs)。
+#### 调度粒度
 
-**没有硬件中断时，驱动也能继续推进。** owner 在本轮发布了完成项（TX 完成、RX 完成、WiFi 进度）时会记下一个“队列有进展”的事实并随推进结果返回，运行时据此再安排本组执行一次，让队列线程取走完成项；核心给出的重试期限由线程睡到点后重新调用 owner；控制侧还额外记录 owner 已发布的进度条数，因此此后即使没有新的硬件中断，控制请求也能被推进到结果。[owner 发布结果](tgoskits/drivers/net/aic8800/src/rdif/owner/output.rs)、[控制进展判定](tgoskits/net/ax-net/src/queue_runtime/executor/wifi.rs)。
+调度以队列组的一轮轮询为单位，不以数据包或单次 SDIO 操作为单位。一轮轮询按类别处理 TX 回收、TX 提交、RX 补充与 RX 回收，每类上限 64 项；线程一轮服务本 CPU 上的多个组，整轮上限 256 项，用尽即让出 CPU 后继续。驱动一侧的推进粒度是一次 `AicOwner::rearm_and_advance`，其中最多执行 16 个内部步骤。中断引起的驱动工作量因此有界，不会在单次调用中无限展开。
 
-**预算是让出 CPU 的依据。** owner 一轮最多 16 步；队列线程按组、按类别各有批量上限，CPU 级预算是每轮 256 项工作，用尽即让出 CPU 后继续；协议线程的连续轮询也受次数与时间约束（最多 10 次、2 毫秒）。因此无线芯片在等待 flow credit、等待固件确认或等待 SDIO 命令完成时，线程是阻塞在中断或期限上，而不会反复读寄存器。这里的“异步”指的是状态被保留、稍后由中断或期限继续推进，不是每个包生成一个任务。[AIC 步骤预算](tgoskits/drivers/net/aic8800/src/rdif/owner/progress.rs)、[协议线程预算](tgoskits/net/ax-net/src/poll_runtime.rs)、[队列线程主循环](tgoskits/net/ax-net/src/queue_runtime/executor/mod.rs)。
+#### 及时性
 
-**一个完整的收包时序**把这些线索串起来：芯片拉起 `CARD_INT` → 硬中断记录事实、屏蔽电平源并唤醒该 CPU 上的队列线程 → 线程处理完本轮队列后推进 owner，owner 把卡事实交给核心，核心提出 FIFO 读请求 → 该 SDIO 操作尚未完成，owner 保存它并返回等待条件 → 线程恢复中断投递后睡下 → 控制器完成中断再次唤醒线程 → owner 用同一份已确认的事件继续**同一次**操作 → 完成后核心解析出帧并发布到完成环 → 线程回收缓冲区、补充替代缓冲区，并请求协议线程取帧。发包时序与之对称：协议线程放入待发帧并通知线程，owner 提交 SDIO 写后同样等待控制器完成中断，完成后归还缓冲区，并强制回到恢复边界检查卡中断。
+中断的唤醒与中断的处理是两个环节：唤醒可以立即发生，处理固定落在轮询边界上。队列组的状态机只在空闲时接受中断的唤醒（转入待执行并通知线程）；对已待执行或正在轮询的组，中断只留下标记，既不打断当前轮询，也不在中断上下文里推进驱动。该标记使组在轮询结束时回到待执行而不转入空闲，线程因此回到循环顶部立即开始下一轮，并在那一轮的结束阶段（`rearm_and_check`，同一次调用中也恢复中断投递）才把中断事实交给 owner。从中断到达到驱动实际处理它，至少要跨过当前这一轮轮询的剩余部分，处理点位于相邻两轮之间的间隙，与 Linux NAPI 中“上半部只调度、下半部在轮询中取用”属同一设计。延迟非零，但受轮询预算约束而有界；线程被唤醒后何时取得 CPU 由内核调度决定。期限等待属于同一模式：到期由固定的 worker 线程取出后才唤醒等待者，到期时刻与实际处理时刻之间同样隔着一次 worker 轮次。
 
-关闭同样固定在这个 CPU 上：运行时先在 owner CPU 上隔离队列组、撤销并同步中断注册，再让线程执行停止；只有在能确认 DMA 已停止时，驱动持有的缓冲区才被释放，否则整个队列组被隔离。各级队列传递缓冲区，固定 CPU 的队列线程调用 rdif，owner 在该线程中被中断与期限驱动着一步步推进。
-
-## 三、驱动核心怎样组织业务
-
-下图先标出 rdif、驱动核心和 SDIO/SDMMC 的关系。核心给出动作，owner 负责执行并把结果交回；第三部分再展开核心内部的业务设计。
+## 三、驱动的完整构成
 
 ```mermaid
 flowchart TD
-    Q[触发来源：<br/>1. ax-net CPU 队列线程<br/>2. 调用通用队列<br/>3. 控制及中断接口]
-    O[rdif：AicOwner<br/>持有并推进核心与卡]
-    D[驱动核心：AicDevice<br/>保存业务状态，决定下一步动作]
-    C[sdmmc-protocol：SdioCard<br/>组织 SDIO 卡操作]
-    H[sdmmc-host 与具体控制器<br/>执行命令、DMA，报告完成]
-    W[AIC8800 芯片]
+    subgraph RT["ax-net 运行环境"]
+        QT["net-queue-cpuN 队列线程<br/>固定 CPU，持有队列组"]
+        TM["等待期限与重试"]
+        TM --> QT
+    end
 
-    Q -->|业务请求与唤醒| O
-    O -->|调用 advance，交入事件| D
-    D -->|返回动作或业务结果| O
-    O -->|提交并继续推进 SDIO 操作| C
-    C -->|推进返回：完成或待继续| O
-    C -->|控制器命令与数据传输| H
-    H -->|经 SDIO 总线通信| W
+    subgraph AD["rdif 适配层"]
+        EP["设备端点<br/>启动、TX/RX 队列、WiFi 控制、中断"]
+        OW["AicOwner<br/>唯一持有并推进核心与卡"]
+        EP -->|"转发调用"| OW
+        OW -->|"发布结果"| EP
+    end
+
+    subgraph CO["驱动核心 AicDevice：纯状态机"]
+        ST["启动与生命周期<br/>卡识别、固件与 RF、LMAC/FDRV"]
+        CT["控制面<br/>扫描、连接、断连、AP、EAPOL"]
+        DP["数据面<br/>待发帧队列、RX 扫描与解封装"]
+        ST -->|"Ready 之后"| CT
+        ST --> DP
+    end
+
+    CARD["sdmmc-protocol：SdioCard<br/>组织 CMD52/CMD53 与 DMA"]
+    HOST["sdmmc-host 与控制器<br/>执行命令与传输、报告完成"]
+    IRQ["硬中断端点<br/>记录事实、屏蔽电平源"]
+    CHIP["AIC8800 芯片"]
+
+    QT -->|"启动与业务请求"| EP
+    EP -->|"完成项与业务事件"| QT
+    OW -->|"advance：交入事件"| CO
+    CO -->|"动作：SDIO 请求、业务事件、等待"| OW
+    OW -->|"提交并继续推进 SDIO 操作"| CARD
+    CARD --> HOST
+    HOST -->|"SDIO 总线：命令与数据"| CHIP
+    CHIP -.->|"CARD_INT"| IRQ
+    HOST -.->|"完成中断"| IRQ
+    IRQ -.->|"IrqLatch 与线程唤醒"| QT
+
+    classDef env fill:#dcf5e4,stroke:#288451,color:#123322
+    classDef core fill:#dceeff,stroke:#2874a6,color:#102b40
+    classDef card fill:#eee0ff,stroke:#7546a6,color:#27143c
+    classDef hw fill:#fff1c2,stroke:#a66a00,color:#302000
+    class QT,TM,EP,OW env
+    class ST,CT,DP core
+    class CARD,HOST card
+    class CHIP,IRQ hw
 ```
 
-### 3.1 一个 `AicDevice`，一份芯片状态
+## 四、沿数据方向看 RX 与 TX
 
-`AicDevice` 内部主要分成三组状态：[生命周期](tgoskits/drivers/net/aic8800/src/device/owner.rs)记录 `Stopped → Starting → Ready` 以及停止、失败、固件 mailbox 和控制事务；I/O 状态记录当前 SDIO 请求 ID、用途、待执行下一步和 RX 扫描位置；数据面状态保存有界收包事件、待发帧、当前 TX、内部 EAPOL 帧与链路身份。`advance` 先处理新输入和当前 SDIO 完成，再处理待发动作、期限及对应阶段的状态机。一个时间点只允许一个活动 SDIO 操作，完成必须与请求 ID 相符。
+本节描述普通 IP 数据的收发：ARP 由网络栈自身处理，WiFi 固件确认与 EAPOL 由 AIC 控制路径处理。
 
-“owner”有两个层次。纯核心的 `AicDevice` 通过唯一的可变引用维护 AIC 协议状态；rdif 的 `AicOwner` 进一步独占 `SdioCard`、host bus、card IRQ 控制和活动事务。hard IRQ 端点拥有独立的 IRQ handle，只采样、确认及锁存状态，不在中断中跑卡协议或读 FIFO。启动成功后，`AicOwner` 从启动器转移到 poll group 的 IRQ 控制端口；并没有为 Function 2 再创建一套 owner。[owner 推进](tgoskits/drivers/net/aic8800/src/rdif/owner/progress.rs)、[IRQ 端点](tgoskits/drivers/net/aic8800/src/rdif/device/endpoints/irq.rs)、[启动器](tgoskits/drivers/net/aic8800/src/rdif/device/endpoints/startup.rs)。
+### 4.1 TX：从设备队列到芯片 FIFO
 
-### 3.2 芯片差异与启动
+```mermaid
+flowchart TD
+    A["队列线程取出待发帧<br/>调用 rdif TX 接口 AicTxQueue::submit"] --> B["owner 取帧并复制给核心<br/>原缓冲区保留待归还"]
+    B --> C["核心 TX 队列（至多 128 帧）<br/>先 EAPOL 后普通帧；普通帧需 VIF 与 station index"]
+    C --> D{"flow credit 是否足够"}
+    D -->|"不足"| E["当前帧保留在 ActiveTx<br/>1 ms 后重查"]
+    E --> D
+    D -->|"足够"| F["构造 28 字节 hostdesc 与 SDIO 头<br/>D80 用 V3 CRC 头，DC 用 V1"]
+    F --> G["SdioCard：CMD53 写<br/>SDHCI 以 DMA 传输"]
+    G -->|"经 SDIO 总线"| H["AIC8800 芯片 FIFO"]
+    G -.->|"控制器完成中断"| I["核心：TransmitComplete(token)"]
+    I --> J["owner 归还缓冲区 → tx_complete 环"]
+    J --> K["队列线程回收 → tx_free"]
 
-`ChipProfile` 把 D80 与 DC 的 Function 编号、V3/V1 寄存器布局、传输头、mailbox 流控及固件流程集中起来。D80 的命令和数据都在 Function 1；DC 的命令在 Function 2、数据在 Function 1。两者仍由同一 `SdioCard` 和 owner 管理。未知变体没有默认兼容 profile。[芯片 profile](tgoskits/drivers/net/aic8800/src/profile.rs)、[寄存器映射](tgoskits/drivers/net/aic8800/src/registers.rs)。
+    classDef queue fill:#dcf5e4,stroke:#288451,color:#123322
+    classDef driver fill:#eee0ff,stroke:#7546a6,color:#27143c
+    classDef hw fill:#fff1c2,stroke:#a66a00,color:#302000
+    class A,K queue
+    class B,C,F,G,I,J driver
+    class H hw
+```
 
-启动大致按“设置 Function 块大小并启用 → 配置 Function 中断与 vendor 寄存器 → 识别修订版 → 上传对应固件/patch/RF 配置 → 启动固件 → 执行 LMAC/FDRV 配置 → 得到合法 MAC 与 firmware VIF → 开芯片中断 → `Started`”推进。D80 和 DC 的固件子流程各自实现；最终都必须完成 MAC、信道、站点接口等配置，不能仅凭固件已经运行就发布网络设备。固件命令沿唯一 mailbox 排队，写入后通过 card IRQ 等待匹配的 confirmation 或超时。[启动状态机](tgoskits/drivers/net/aic8800/src/device/startup/mod.rs)、[固件阶段](tgoskits/drivers/net/aic8800/src/device/startup/firmware.rs)、[mailbox](tgoskits/drivers/net/aic8800/src/device/mailbox.rs)。
+图中每个交接点都是缓冲区所有权的转移。
 
-### 3.3 控制与数据共用硬件通路
+#### 队列到 owner
 
-Ready 后，扫描、连接、断连及开放式 AP 启动都变成 `ControlRequest`，再由 `ControlState` 排列 LMAC 命令。连接的接受确认与真正关联指示分开处理；WPA2 还要走 EAPOL M1/M2/M3/M4、密钥安装和控制端口打开，之后才向外报告控制完成。EAPOL 收发留在驱动内部，不作为普通 Ethernet RX 交给 IP 栈。当前 AP 控制流程可提交启动请求并校验确认；普通数据 TX 使用已学习的 station index，因此不能由“AP 启动成功”推断 AP 客户端数据面已经完整实现。[控制状态机](tgoskits/drivers/net/aic8800/src/device/control.rs)、[链路身份](tgoskits/drivers/net/aic8800/src/device/link.rs)、[WPA2 逻辑](tgoskits/drivers/net/aic8800/src/wpa2.rs)。
+队列线程取出待发帧并调用 rdif TX 接口，`AicTxQueue::submit` 把缓冲区移入 `tx_submit` 环；owner 取帧时把帧字节复制给核心，同时保留原缓冲区以备归还，所有权由此转到驱动侧。[rdif 队列](tgoskits/drivers/net/aic8800/src/rdif/device/queues.rs)、[owner 输出](tgoskits/drivers/net/aic8800/src/rdif/owner/output.rs)。
 
-## 四、在内核里如何运行：中断、等待与 CPU
+#### 核心到芯片
 
-一个 SDIO 控制器中断可能同时包含 card-level `CARD_INT` 和命令或 DMA 完成。hard IRQ 读取并确认控制器状态，将简短事实合并到预分配的原子 latch，然后唤醒所属队列组。owner 先把 card 事实送进 AIC 核心，再用同一已确认中断推进活动的 `SdioCard` 事务。后者完成后再把带请求 ID 的 `SdioCompletion` 送回核心。card IRQ 只是提示“设备侧可能有待取数据”；FIFO 的长度读取、CMD53 和帧解析仍在队列线程里执行。[IRQ latch](tgoskits/drivers/net/aic8800/src/rdif/device/shared.rs)、[owner 处理](tgoskits/drivers/net/aic8800/src/rdif/owner/progress.rs)。
+核心的 TX 队列至多排 128 帧，先处理内部 EAPOL 再处理普通帧；只有取得 firmware VIF 与 peer station index 才能构造普通数据 TX。提交前先读芯片 flow credit，并为命令保留两个 buffer，credit 不足时当前帧保留在 `ActiveTx`、1 ms 后重查。credit 足够后，核心把 MAC 与 EtherType 放进 28 字节 FULLMAC `hostdesc`，只把剩余 L3 payload 放在描述符之后，外包 SDIO 数据头并按块对齐——D80 使用 V3 CRC 头，DC 使用 V1 格式——再经 `SdioCard` 以 CMD53 与 SDHCI 写出。[核心 TX 队列](tgoskits/drivers/net/aic8800/src/tx.rs)、[TX 封装](tgoskits/drivers/net/aic8800/src/protocol.rs)、[流控和完成](tgoskits/drivers/net/aic8800/src/device/data_plane.rs)、[SDIO 操作映射](tgoskits/drivers/net/aic8800/src/rdif/owner/operation.rs)。
 
-每轮队列 poll 先暂时关闭相关中断投递，按 CPU 预算处理 TX 回收、TX 提交、RX 补充及 RX 完成，再让设备 owner 前进一步。空闲前 owner **先**恢复控制器 completion IRQ 并检查是否已有完成，**再**恢复 card IRQ 并检查是否仍为高电平；若检查发现待处理事实，立即安排下一轮。这一顺序用于闭合屏蔽窗口中的竞态。纯计时等待返回 `RetryAt`；需要设备中断的等待返回 `WaitForInterrupt` 或带超时的 `WaitForInterruptUntil`。控制器命令完成 IRQ 与芯片 card IRQ 是不同来源，前者不会因为等待固件确认而被当作纯定时器关闭。[rearm 逻辑](tgoskits/drivers/net/aic8800/src/rdif/owner/progress.rs)、[队列 poll](tgoskits/net/ax-net/src/queue_runtime/executor/mod.rs)。
+#### 完成与回收
 
-CPU 使用也受预算限制。AIC owner 每次推进最多做 16 个内部步骤；队列线程按组/CPU 预算处理工作，预算用尽会让出 CPU；协议线程连续执行也受 poll 次数和时间预算约束。无线芯片等待 credit、固件确认或 SDIO 命令完成时，线程通过中断通知或期限等待，不靠驱动核心持续忙轮询。短暂 TX 流控不足时，当前帧保留在 `ActiveTx`，1 ms 后重查 credit；期间 card IRQ 仍能驱动 RX。这里的“异步”是状态被保留、稍后由 IRQ 或定时唤醒继续推进，不意味着每个包生成一个任务。[AIC 步骤预算](tgoskits/drivers/net/aic8800/src/rdif/owner/progress.rs)、[协议线程预算](tgoskits/net/ax-net/src/poll_runtime.rs)。
+控制器报告传输完成后，核心发出 `TransmitComplete(TxToken)`；owner 按发送标识找到保留的缓冲区并放入 `tx_complete` 环，队列线程回收后放入 `tx_free` 供后续发送复用。这个完成点证明主机到设备的 SDIO 写已结束、缓冲区可以回收；代码中的 firmware data confirmation 只作 trace，不能据此声称远端无线接收成功。[核心完成事件](tgoskits/drivers/net/aic8800/src/device/data_plane.rs)、[token 回收](tgoskits/drivers/net/aic8800/src/rdif/owner/output.rs)。
 
-## 五、沿数据方向看 RX 与 TX
+### 4.2 RX：从芯片 FIFO 到设备队列
 
-以下描述普通 IP 数据。ARP 会由 `EthernetDevice` 自行处理；WiFi 固件确认和 EAPOL 由 AIC 控制路径处理，因此不会作为普通 IP 包进入 socket。
+```mermaid
+flowchart TD
+    CH["AIC8800 芯片"] -.->|"CARD_INT"| A["硬中断：锁存事实、屏蔽电平源<br/>唤醒队列线程"]
+    A --> B["owner 把事实交给核心<br/>核心启动一次 RX scan"]
+    B --> C["按 profile 读 FIFO<br/>DC：先 Function 2 命令 FIFO，再 Function 1 数据 FIFO<br/>D80：两类流量共用 Function 1"]
+    C -->|"重复读块数直至为空"| D["SdioCard：CMD53 读<br/>SDHCI 以 DMA 取回字节"]
+    D --> E["解析器按包类型分流<br/>固件 confirmation、异步 indication、<br/>data confirmation、print 与数据帧"]
+    E -->|"数据帧"| F["去厂商硬件头 → 802.11 MPDU<br/>去无线 MAC、加密头与 LLC/SNAP"]
+    F --> G["必要时拆 A-MSDU<br/>得到一个或多个 Ethernet 帧"]
+    G --> H["普通帧：AicEvent::Receive<br/>事件队列有包数与字节上限"]
+    E -.->|"EAPOL"| I["连接状态机<br/>不作为普通 RX 交给 IP 栈"]
+    H --> J["owner 复制进 rdif RX 缓冲区<br/>→ rx_complete 环"]
+    J --> K["队列线程：回收完成项并补替代缓冲区<br/>帧交回协议侧"]
 
-### 5.1 TX：从 socket 到芯片 FIFO
+    classDef queue fill:#dcf5e4,stroke:#288451,color:#123322
+    classDef driver fill:#eee0ff,stroke:#7546a6,color:#27143c
+    classDef hw fill:#fff1c2,stroke:#a66a00,color:#302000
+    class A,CH hw
+    class B,C,D,E,F,G,H,I,J driver
+    class K queue
+```
 
-1. 应用的 TCP、UDP 或 raw socket 写入先进入 `ax-net` 的 socket 状态；例如 TCP `try_send` 写入 smoltcp socket 的发送缓冲区并调用 `request_poll`。这一步说明“已交给网络栈”，并非“已写到无线芯片”。唯一协议线程醒来后执行 smoltcp poll，`Router::dispatch` 做路由与下一跳选择。[TCP 发送入口](tgoskits/net/ax-net/src/tcp.rs)、[协议轮询](tgoskits/net/ax-net/src/service.rs)、[Router 发送](tgoskits/net/ax-net/src/router.rs)。
-2. `EthernetDevice` 对下一跳做 ARP 查找；未解析时暂存 IP 包并发送 ARP，请求完成后重试。地址已知时，它把 IP 包加上目的/源 MAC 与 EtherType，交给 `QueueFramePort`。协议侧通常直接填入可用 TX token；暂时没有 token 时，runtime 的每设备 FIFO 最多保留 64 帧，达到上限才返回 `Again`。[Ethernet 封装](tgoskits/net/ax-net/src/device/ethernet.rs)、[队列策略](tgoskits/net/ax-net/src/queue_runtime/executor/mod.rs)、[策略配置](tgoskits/os/arceos/modules/axruntime/src/devices.rs)。
-3. 协议线程与队列线程通过 SPSC 交接 TX token；队列线程把 token 提交到 AIC 的 rdif TX 环。owner 取走 token，读取 Ethernet 字节并附上 `TxToken` 交给核心。核心的 TX 队列至多排 128 帧；它先处理内部 EAPOL，再处理普通帧。只有已取得 firmware VIF 和 peer station index 才能构造普通数据 TX。[rdif 队列](tgoskits/drivers/net/aic8800/src/rdif/device/queues.rs)、[owner 输出](tgoskits/drivers/net/aic8800/src/rdif/owner/output.rs)、[核心 TX 队列](tgoskits/drivers/net/aic8800/src/tx.rs)。
-4. 核心把 Ethernet 头中的 MAC/EtherType 放入 28 字节 FULLMAC `hostdesc`，只把剩余 L3 payload 放在 descriptor 后，外包 SDIO 数据头并按块对齐。D80 使用 V3 CRC 头，DC 使用 V1 格式。提交前先读芯片 flow credit，并为命令保留两个 buffer；不足时保留当前帧等待重试。credit 足够后提出 FIFO 写请求，adapter 申请拥有型 DMA，`SdioCard` 经 CMD53 和 SDHCI 写入。[TX 封装](tgoskits/drivers/net/aic8800/src/protocol.rs)、[流控和完成](tgoskits/drivers/net/aic8800/src/device/data_plane.rs)、[SDIO 操作映射](tgoskits/drivers/net/aic8800/src/rdif/owner/operation.rs)。
-5. 控制器报告 SDIO 事务完成后，核心发出 `TransmitComplete(TxToken)`；owner 将原 rdif buffer 放进完成环，队列线程回收 token 并唤醒协议侧清理可能滞留的 FIFO。这个完成点证明主机到设备的 SDIO 写已结束并允许回收 buffer；代码中的 firmware data confirmation 只作 trace，不能据此声称远端无线接收成功。[核心完成事件](tgoskits/drivers/net/aic8800/src/device/data_plane.rs)、[token 回收](tgoskits/drivers/net/aic8800/src/rdif/owner/output.rs)。
+#### 中断到扫描
 
-### 5.2 RX：从芯片 FIFO 到 socket
+芯片拉起 card IRQ，硬中断只锁存事实并唤醒固定 CPU 的队列线程；owner 把该事实交给核心，核心启动一次 RX scan。DC 先查 Function 2 命令 FIFO，再查 Function 1 数据 FIFO；D80 的两类流量共用 Function 1。每条路径重复读块数直至为空，扫描期间出现的新电平合并处理，不堆积无限个扫描请求。[扫描状态机](tgoskits/drivers/net/aic8800/src/device/data_plane.rs)、[profile](tgoskits/drivers/net/aic8800/src/profile.rs)。
 
-1. 芯片拉起 card IRQ。hard IRQ 只锁存事实并唤醒固定 CPU 的队列线程；owner 将该事实交给核心，核心启动一次 RX scan。DC 先查 Function 2 命令 FIFO，再查 Function 1 数据 FIFO；D80 的两类流量共用 Function 1。每个路径重复读块数直至空，活动扫描期间的新电平合并处理，不堆积无限个扫描请求。[扫描状态机](tgoskits/drivers/net/aic8800/src/device/data_plane.rs)、[profile](tgoskits/drivers/net/aic8800/src/profile.rs)。
-2. 核心按 profile 解释 block count 或 byte mode 长度，发出 FIFO 读请求。adapter 为 CMD53 准备 DMA，等待控制器完成，再把读出的字节交回核心。D80 的 `OTHER` 中断还会走独立的读/清寄存器流程。FIFO 聚合解析器依据包类型分开固件 confirmation、异步 indication、data confirmation、print 与数据帧；长度和控制流量均有边界检查。[长度解释](tgoskits/drivers/net/aic8800/src/registers.rs)、[RX 解析器](tgoskits/drivers/net/aic8800/src/rx.rs)。
-3. 普通数据帧先去掉厂商硬件头，再从 802.11 MPDU 去掉无线 MAC、加密头及 LLC/SNAP，必要时拆出 A-MSDU 子帧，形成一个或多个 Ethernet 帧。EAPOL 留给连接状态机；普通帧作为 `AicEvent::Receive` 发布。核心事件队列有包数与字节上限，过量普通 RX 可丢弃而不能无限占内存。[解封装与事件](tgoskits/drivers/net/aic8800/src/device/data_plane.rs)、[事件容量](tgoskits/drivers/net/aic8800/src/device/owner.rs)。
-4. owner 将 Ethernet 帧复制进已提交的 rdif RX buffer，放入完成环；没有空 buffer 时暂存一帧并等待补充。队列线程回收完成项，先补上替代 RX token，再把旧 token 交给协议侧。协议线程通过 `QueueFramePort`、`EthernetDevice` 取帧；`Router` 提取 IP payload 交给 smoltcp，最终唤醒对应 socket 的读者。ARP 在 Ethernet 层消化，未知 EtherType 不会进入 IP socket。[RX 发布](tgoskits/drivers/net/aic8800/src/rdif/owner/output.rs)、[队列回收/补充](tgoskits/net/ax-net/src/queue_runtime/executor/mod.rs)、[Ethernet RX](tgoskits/net/ax-net/src/device/ethernet.rs)、[Router RX](tgoskits/net/ax-net/src/router.rs)。
+#### 读与分流
 
-两条链的异步边界可以压缩为：**socket／协议线程 ↔ SPSC 队列 ↔ 固定 CPU 的 AIC owner ↔ SDIO 完成 IRQ／card IRQ ↔ 芯片**。软件队列的“已提交”、SDIO 的“已完成”、控制命令的 firmware confirmation以及应用的“已收到”是不同阶段；定位丢包或停滞时应先分清卡在哪一个阶段。
+核心按 profile 解释 block count 或 byte mode 长度并发出 FIFO 读请求，适配层为 CMD53 准备 DMA、等待控制器完成，再把读出的字节交回核心；D80 的 `OTHER` 中断还走独立的读/清寄存器流程。解析器按包类型把聚合数据分流为固件 confirmation、异步 indication、data confirmation、print 与数据帧，长度与控制流量均有边界检查。[长度解释](tgoskits/drivers/net/aic8800/src/registers.rs)、[RX 解析器](tgoskits/drivers/net/aic8800/src/rx.rs)。
+
+#### 解封装
+
+普通数据帧先去掉厂商硬件头，再从 802.11 MPDU 去掉无线 MAC、加密头与 LLC/SNAP，必要时拆出 A-MSDU 子帧，形成一个或多个 Ethernet 帧；EAPOL 留给连接状态机，不作为普通 RX 交给 IP 栈。核心的事件队列有包数与字节上限，过量的普通 RX 会被丢弃，不会无限占用内存。[解封装与事件](tgoskits/drivers/net/aic8800/src/device/data_plane.rs)、[事件容量](tgoskits/drivers/net/aic8800/src/device/owner.rs)。
+
+#### 上交设备队列
+
+owner 把 Ethernet 帧复制进已提交的 rdif RX 缓冲区并放入 `rx_complete` 环；没有空缓冲区时暂存一帧，等队列线程补充后再发。队列线程回收完成项并先补上替代缓冲区，随后把帧交回协议侧。[RX 发布](tgoskits/drivers/net/aic8800/src/rdif/owner/output.rs)、[队列回收/补充](tgoskits/net/ax-net/src/queue_runtime/executor/mod.rs)。
+
+两条链的异步边界可以压缩为：**协议侧 ↔ SPSC 队列 ↔ 固定 CPU 的 AIC owner ↔ SDIO 完成 IRQ／card IRQ ↔ 芯片**。软件队列的“已提交”、SDIO 的“已完成”、控制命令的 firmware confirmation 以及应用的“已收到”是不同阶段；定位丢包或停滞时应先分清卡在哪一个阶段。
