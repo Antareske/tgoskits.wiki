@@ -22,13 +22,15 @@
 
 ## 2. 驱动的异步程度
 
-### 2.1 非阻塞性
+### 2.1 非阻塞，但是软硬件是串行的
 
-`AicDevice::advance` 每次调用返回至多一个可观察动作（`drivers/net/aic8800/src/device/mod.rs:21-58`）。核心不创建线程、不注册中断、不休眠、不自旋。上层 `rdif` 适配层同样没有执行线程，只通过有界 SPSC 队列交换数据。
+`AicDevice::advance` 每次调用返回至多一个可观察动作。核心和 `rdif` 适配层没有执行线程，只通过有界 SPSC 队列交换数据。协议侧的 `tx_ready` 队列对接驱动侧的 submit 环，`DmaBuffer` 在 submit 与 complete 两个方向的环之间轮转。
 
-完成路径不依赖寄存器轮询。SDHCI 硬中断上半部将状态锁存进 `AtomicU64` mailbox（`drivers/blk/sdhci-host/src/host/irq_state.rs`），任务上下文以原子操作取用，不产生 MMIO。寄存器节奏轮询仅出现在非数据路径，包括 CMD/DAT inhibit 未清、R1b busy，以及 Reset、SetClock、SetSignalVoltage 等可能挂起的总线操作，统一按 100 µs 定速重试（`drivers/blk/sdhci-host/src/command.rs:256`、`drivers/blk/sdhci-host/src/host2/bus.rs:126-131`）；PowerOn、PowerOff、SetBusWidth 等操作一步完成。
+完成路径不依赖寄存器轮询。SDHCI 硬中断上半部将状态锁存进 `AtomicU64` mailbox，任务上下文随后以原子操作取用，不产生 MMIO。寄存器节奏轮询仅出现在非数据路径，包括 CMD/DAT inhibit 未清、R1b busy，以及 Reset、SetClock、SetSignalVoltage 等可能挂起的总线操作，统一按 100 µs 定速重试，与数据传输无关；PowerOn、PowerOff、SetBusWidth 等操作一步完成。
 
-等待硬件期间 CPU 会让出。
+等待硬件期间 CPU 会让出。中断发生后，硬中断处理读取并确认状态寄存器，将事件锁存后唤醒队列线程。线程醒来先对队列做一轮有限次数的轮询（循环调用 rdif 收发接口处理 TX 回收、TX 提交与 RX 收发，每类上限 64 项、整轮上限 256 项）；轮询结束后，线程在同一处推进 `AicDevice` 与 `SdioCard`，若期间有新调度插入则本轮不推进，直接开始下一轮。对于 TX，一次推进最多向硬件提交一笔 SDIO 事务，而发出一个数据包需要依次完成 flow credit 读取与数据写入两笔事务。两笔事务分属不同轮次且互不重叠，因此同一时刻处于发送流程中的数据包数恒为 1。
+
+总的来说，在队列线程主循环这，驱动先处理 tx、rx 队列（TX 回收、TX 提交、RX 发布、RX 回收补充），再推进 owner 硬件业务，一次轮询就是串行的。
 
 ### 2.2 流水线深度
 
