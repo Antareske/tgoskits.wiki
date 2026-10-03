@@ -31,6 +31,8 @@
 - [SDHCI XFER_COMPLETE 丢唤醒窗口的修复与效果](SDHCI-XFER_COMPLETE-丢唤醒窗口的修复与效果)：把完成检查与任务入队收拢进同一关中断临界区，关闭丢唤醒窗口。
 - [SG2002 WiFi 上行 eBPF 监测](SG2002-WiFi-上行-eBPF-监测)：用 kprobe/kretprobe 探针监测上行传输被 CPU 调度阻塞的行为。
 - [SG2002 WiFi 新同步原语的影响](SG2002-WiFi-新同步原语的影响)：主线锁统一重构对 WiFi 驱动的三重影响、信用事件化尝试与 raw 修复评估。
+- [AIC8800 驱动层原理分析](StarryOS-AIC8800-WiFi-驱动分析文档)：从 WiFi 功能出发，梳理驱动核心、rdif 接入层、SDIO 链路与数据平面的构成与运行流程。
+- [AIC8800 SDIO 吞吐瓶颈静态分析](AIC8800-WiFi-驱动异步实现情况)：分析 TX/RX 路径的异步程度、每包固定开销与改进优先级。
 
 ## 测试报告
 
