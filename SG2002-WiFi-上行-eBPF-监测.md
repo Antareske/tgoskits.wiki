@@ -1,11 +1,13 @@
 # SG2002 WiFi 上行 eBPF 监测
 
+本文写于 2026 年 8 月，记录写作当时的代码状态；文中的文件路径与实现细节与当前主线已有出入。
+
 **网卡**：AIC8800D80
 
 commit: 
-[7b7c275](https://github.com/Antareske/tgoskits/commit/7b7c275ba42e777347a51e90529e41f347c78bb4) |
-[56e2b41](https://github.com/Antareske/tgoskits/commit/56e2b4119c9d7d58d731336ffe0489e7d0f8df81) |
-[d101690](https://github.com/Antareske/tgoskits/commit/d101690e9945200ba3f520d968174b931a2949de)
+[7b7c275](https://github.com/rcore-os/tgoskits/commit/7b7c275ba42e777347a51e90529e41f347c78bb4) |
+[56e2b41](https://github.com/rcore-os/tgoskits/commit/56e2b4119c9d7d58d731336ffe0489e7d0f8df81) |
+[d101690](https://github.com/rcore-os/tgoskits/commit/d101690e9945200ba3f520d968174b931a2949de)
 
 ## 说明
 
@@ -85,7 +87,7 @@ SDIO_WR_LAT  3617 0 0 0 0 0 0 0 (total=3617)
 
 ### 测试 2：板子上传流量，撞进调度时间片
 
-及其卡顿，连命令行都显示地极慢：
+极其卡顿，连命令行都显示得极慢：
 
 | 指标 | 值 |
 |------|-----|
@@ -106,7 +108,7 @@ SDIO_WR_LAT  17 0 0 0 0 314 0 0 (total=331)
 | 0 (<300µs) | 17 | 5.2% |
 | **5 (20–50ms)** | **314** | **94.8%** |
 
-94.8% 的 SDIO 写入被 20-50ms 的时间片拖慢了，这与邵志航老师的发现一致。目前辰龙机器人使用 tgoskits 主线，仍有这个问题。
+94.8% 的 SDIO 写入被 20-50ms 的时间片拖慢了，这与既有的排查结论一致。该问题在主线中仍然存在。
 
 ## 结论
 

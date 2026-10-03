@@ -1,5 +1,7 @@
 # SDHCI XFER_COMPLETE 中断驱动 PIO 传输完成的实现
 
+本文写于 2026 年 8 月，记录写作当时的代码状态；文中的文件路径与实现细节与当前主线已有出入。
+
 ## 背景
 
 SG2002 荔枝派的 SDHCI 通过 PIO 模式与 AIC8800 WiFi 芯片通信。CMD53 数据传输完成后（读或写完一帧），硬件在 `INT_STATUS_NORM` 寄存器中置位 `XFER_COMPLETE` 为 1，若此时 `NORM_INT_SIG_EN` 的 `XFER_COMPLETE` 设为 1，则 SDHCI 会通过 PLIC 触发中断唤醒阻塞的任务，将传输完成到任务恢复的延迟降至中断响应时间。
