@@ -34,4 +34,4 @@
 
 ## 测试报告
 
-- [net-bench 测试报告 — x86_64 vhost（smp=1，KVM）](QEMU-net‐bench-result)：StarryOS 与 Linux 在 QEMU vhost 下的吞吐、PPS 与协议开销对比。
+- [net-bench 测试报告 — x86_64 vhost（smp=1，KVM）](QEMU-net‐bench-result)：训练营阶段收尾。StarryOS 与 Linux 在 QEMU vhost 下的吞吐、PPS 与协议开销对比。
