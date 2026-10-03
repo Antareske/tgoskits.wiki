@@ -17,6 +17,10 @@
 
 - [AIC8800 驱动层原理分析](StarryOS-AIC8800-WiFi-驱动分析文档)
 - [AIC8800 SDIO 吞吐瓶颈静态分析](AIC8800-WiFi-驱动异步实现情况)
+- [SDHCI XFER_COMPLETE 中断驱动 PIO 传输完成的实现](SDHCI-XFER_COMPLETE-中断驱动-PIO-传输完成)
+- [SDHCI XFER_COMPLETE 丢唤醒窗口的修复与效果](SDHCI-XFER_COMPLETE-丢唤醒窗口的修复与效果)
+- [SG2002 WiFi 上行 eBPF 监测](SG2002-WiFi-上行-eBPF-监测)
+- [SG2002 WiFi 新同步原语的影响](SG2002-WiFi-新同步原语的影响)
 
 **测试报告**
 
