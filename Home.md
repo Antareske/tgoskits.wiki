@@ -25,8 +25,6 @@
 
 ## 专题分析
 
-- [AIC8800 驱动层原理分析](StarryOS-AIC8800-WiFi-驱动分析文档)：从 WiFi 功能出发，梳理驱动核心、rdif 接入层、SDIO 链路与数据平面的构成与运行流程。
-- [AIC8800 SDIO 吞吐瓶颈静态分析](AIC8800-WiFi-驱动异步实现情况)：分析 TX/RX 路径的异步程度、每包固定开销与改进优先级。
 - [SDHCI XFER_COMPLETE 中断驱动 PIO 传输完成的实现](SDHCI-XFER_COMPLETE-中断驱动-PIO-传输完成)：用传输完成中断替代 yield_now 等待，把上行唤醒延迟从时间片级降到中断响应级。
 - [SDHCI XFER_COMPLETE 丢唤醒窗口的修复与效果](SDHCI-XFER_COMPLETE-丢唤醒窗口的修复与效果)：把完成检查与任务入队收拢进同一关中断临界区，关闭丢唤醒窗口。
 - [SG2002 WiFi 上行 eBPF 监测](SG2002-WiFi-上行-eBPF-监测)：用 kprobe/kretprobe 探针监测上行传输被 CPU 调度阻塞的行为。
